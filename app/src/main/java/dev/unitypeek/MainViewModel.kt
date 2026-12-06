@@ -97,7 +97,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val bytes = withContext(Dispatchers.IO) { FileAccess.readAll(context, uri) }
                 _state.update {
-                    it.copy(stage = "解析中…（${formatSize(bytes.size)}）")
+                    it.copy(stage = "解析中…（${formatSize(bytes.size.toLong())}）")
                 }
                 val result = withContext(Dispatchers.Default) {
                     UnityAnalyzer.analyzeBundle(name, bytes) { p, msg ->
@@ -134,7 +134,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 // 同时按"完整路径"和"文件名"登记，兼容 bundle 里记录的是哪种形式
                 resCache = resCache + (name to bytes) + (name.substringAfterLast('/') to bytes)
                 _state.update {
-                    it.copy(message = "已载入 $name（${formatSize(bytes.size)}）")
+                    it.copy(message = "已载入 $name（${formatSize(bytes.size.toLong())}）")
                 }
             } catch (e: Exception) {
                 _state.update { it.copy(message = "载入 resS 失败：${e.message}") }
