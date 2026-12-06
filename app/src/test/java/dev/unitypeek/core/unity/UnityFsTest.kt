@@ -129,8 +129,7 @@ class UnityFsTest {
             w.raw(buffer)                   // stringBuffer
 
             w.u32(1, true)                  // objectCount
-            // 对象表在 v>=14 下先 align(4)：此时绝对位置为 109，需补 3 字节到 112
-            w.raw(byteArrayOf(0, 0, 0))
+            // v>=14 的对象表要求 align(4)：此处的绝对位置已是 112，正好对齐，无需填充
             w.u64(1, true)                  // pathId
             w.u32(byteStart, true)          // byteStart（相对 dataOffset）
             w.u32(4, true)                  // byteSize
@@ -230,6 +229,9 @@ class UnityFsTest {
         val obj = sf.objects.first()
         assertEquals(1L, obj.pathId)
         assertEquals(4, obj.byteSize)
+        // byteStart 必须是「相对 dataOffset 的偏移 + dataOffset」后的绝对位置
+        assertEquals(sf.dataOffset, obj.byteStart)
+        assertEquals(sf.data.size.toLong(), obj.byteStart + obj.byteSize)
         assertEquals(1, sf.classIdOf(obj))
 
         val bytes = sf.objectBytes(obj)
