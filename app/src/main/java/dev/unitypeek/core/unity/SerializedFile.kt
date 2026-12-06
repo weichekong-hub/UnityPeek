@@ -150,31 +150,24 @@ object SerializedFileParser {
      * 不做 fileSize/dataOffset 与总长度的比较。
      */
     fun looksLikeSerializedFileHeader(head: ByteArray): Boolean {
-        if (head.size < 20) return false
+        if (head.size < 24) return false
         val r = UReader(head, 0, bigEndian = true)
         val metadataSize = r.u32()
-        val version = r.u32().toInt()          // 注意：这里第 2 个 u32 是 fileSize，下面重读
-        r.seek(0)
-        r.u32()                                 // metadataSize
         r.u32()                                 // fileSize
-        val realVersion = r.u32().toInt()
-        if (realVersion < 5 || realVersion > 30) return false
+        val version = r.u32().toInt()
+        r.u32()                                 // dataOffset（注意：必须读掉，否则后面全部错位）
+        if (version < 9 || version > 30) return false
         if (metadataSize <= 0) return false
 
-        var endianByte = 0
-        if (realVersion >= 9) {
-            if (r.pos + 4 > head.size) return false
-            endianByte = r.u8()
-            r.skip(3)
-        } else {
-            return false
-        }
-        val bigEndian = endianByte == 1
-        if (realVersion >= 22) {
+        val endianByte = r.u8()
+        r.skip(3)
+        if (endianByte != 0 && endianByte != 1) return false
+
+        if (version >= 22) {
             if (r.pos + 32 > head.size) return false
             r.skip(32)
         }
-        return plausibleUnityVersion(head, r.pos, bigEndian)
+        return plausibleUnityVersion(head, r.pos, endianByte == 1)
     }
 
     // ---------------- 完整解析 ----------------

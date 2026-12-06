@@ -11,12 +11,25 @@ android {
         applicationId = "dev.unitypeek"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 4
+        versionName = "1.4"
         vectorDrawables { useSupportLibrary = true }
     }
 
+    signingConfigs {
+        // 固定签名：CI 每次构建若用临时 debug keystore，覆盖安装会被系统拒绝
+        create("unitypeek") {
+            storeFile = file("keystore/debug.keystore")
+            storePassword = "unitypeek"
+            keyAlias = "unitypeek"
+            keyPassword = "unitypeek"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("unitypeek")
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

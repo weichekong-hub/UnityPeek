@@ -277,26 +277,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 var done = 0
                 var failed = 0
                 var totalBytes = 0L
+                var truncated = false
                 val budget = 150L * 1024 * 1024
+                val wanted = targets.mapTo(LinkedHashSet()) { it.path }
+                val nameByPath = targets.associate { it.path to it.displayName }
 
-                for (entry in targets) {
-                    val bytes = withContext(Dispatchers.IO) {
-                        ApkContainer.readEntry(holder, entry.path)
-                    }
-                    if (bytes == null) {
-                        failed++
-                        continue
-                    }
+                // 单趟遍历 zip：上千个碎片文件也只解压一遍
+                ApkContainer.forEachEntry(holder, wanted) { path, bytes ->
+                    if (truncated) return@forEachEntry
                     done++
-                    _state.update { s ->
-                        s.copy(
-                            progress = done.toFloat() / targets.size.toFloat(),
-                            stage = "解析 $done/${targets.size}：${entry.displayName}" +
-                                "（已得 ${assets.size} 个资源）",
-                        )
+                    val shortName = nameByPath[path] ?: path.substringAfterLast('/')
+                    if (done % 5 == 1 || done == targets.size) {
+                        _state.update { s ->
+                            s.copy(
+                                progress = done.toFloat() / targets.size.toFloat(),
+                                stage = "解析 $done/${targets.size}：$shortName" +
+                                    "（已得 ${assets.size} 个资源）",
+                            )
+                        }
                     }
                     try {
-                        val r = UnityAnalyzer.analyzeBundle(entry.displayName, bytes)
+                        val r = UnityAnalyzer.analyzeBundle(shortName, bytes)
                         assets.addAll(r.assets)
                         logs.addAll(r.logs)
                         warnings.addAll(r.warnings)
@@ -304,12 +305,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         totalBytes += r.assets.sumOf { a -> a.size.toLong() }
                     } catch (e: Exception) {
                         failed++
-                        warnings.add("${entry.displayName}：${e.message}")
+                        warnings.add("$shortName：${e.message}")
                     }
                     if (totalBytes > budget) {
+                        truncated = true
                         warnings.add("已加载超过 150 MB 资源数据，为保证稳定提前停止；可单独打开剩余文件")
-                        break
                     }
+                }
+
+                if (done < targets.size) {
+                    failed += targets.size - done
                 }
 
                 resCache = emptyMap()

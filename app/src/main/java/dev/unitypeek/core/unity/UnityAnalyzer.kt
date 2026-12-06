@@ -269,6 +269,11 @@ object UnityAnalyzer {
             }
         }
 
+        // 大多数资源类型（Texture2D / Mesh / TextAsset / AudioClip / Shader / Material / Font）
+        // 序列化时第一个字段就是 m_Name，直接从偏移 0 读。
+        tryReadStringAt(data, 0)?.let { if (it.length >= 2 && it.any { c -> c.isLetter() }) return it }
+
+        // 组件类（Renderer / Collider / Animator…）前面有 m_GameObject(PPtr, 12 字节)
         tryReadStringAt(data, 12)?.let { if (it.isNotBlank()) return it }
 
         var p = 8

@@ -138,6 +138,44 @@ object ApkContainer {
         return out
     }
 
+    /**
+     * 单趟遍历 APK，把需要的条目依次交给回调处理。
+     *
+     * 为什么要单趟：readEntry 每读一个条目都要从 zip 开头重新扫一遍，
+     * 一次批量解析上千个碎片文件会退化成 O(n²)，耗时以分钟计。
+     */
+    fun forEachEntry(
+        bytes: ByteArray,
+        wanted: Set<String>,
+        onEntry: (String, ByteArray) -> Unit,
+    ): Int {
+        var count = 0
+        val buf = ByteArray(BUFFER)
+        try {
+            ZipInputStream(ByteArrayInputStream(bytes)).use { zin ->
+                while (true) {
+                    val entry = zin.nextEntry ?: break
+                    if (entry.isDirectory || entry.name !in wanted) {
+                        while (true) { if (zin.read(buf) <= 0) break }
+                        continue
+                    }
+                    val guess = if (entry.size in 1..(64L * 1024 * 1024)) entry.size.toInt() else 16 * 1024
+                    val out = ByteArrayOutputStream(guess)
+                    while (true) {
+                        val n = zin.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                    count++
+                    onEntry(entry.name, out.toByteArray())
+                }
+            }
+        } catch (e: Exception) {
+            // 中途出错时返回已处理的条目数，由调用方决定如何提示
+        }
+        return count
+    }
+
     /** 从 APK 中读出指定条目的完整字节；不存在返回 null */
     fun readEntry(bytes: ByteArray, target: String): ByteArray? {
         val buf = ByteArray(BUFFER)
