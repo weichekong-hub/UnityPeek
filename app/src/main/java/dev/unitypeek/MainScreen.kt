@@ -126,6 +126,7 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
                     ApkEntryListPane(
                         state = state,
                         onOpen = { vm.openApkEntry(it) },
+                        onOpenAll = { vm.openAllApkEntries() },
                         onPick = { pickBundle.launch(arrayOf("*/*")) },
                     )
                 state.error != null -> ErrorPane(
@@ -475,6 +476,7 @@ private fun ExportTypeRow(
 private fun ApkEntryListPane(
     state: UiState,
     onOpen: (String) -> Unit,
+    onOpenAll: () -> Unit,
     onPick: () -> Unit,
 ) {
     val entries = state.apkEntries
@@ -492,11 +494,17 @@ private fun ApkEntryListPane(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    "选择任意一个即可解析",
+                    "点「全部解析」一次性汇总，或选单个文件",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            AssistChip(
+                onClick = onOpenAll,
+                label = { Text("全部解析", style = MaterialTheme.typography.labelSmall) },
+                leadingIcon = { Icon(Icons.Outlined.PlayArrow, null, Modifier.size(16.dp)) },
+            )
+            Spacer(Modifier.width(8.dp))
             AssistChip(
                 onClick = onPick,
                 label = { Text("换文件", style = MaterialTheme.typography.labelSmall) },
@@ -537,7 +545,7 @@ private fun ApkEntryListPane(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                entry.parentDir,
+                                "${entry.kind.label} · ${entry.parentDir}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,

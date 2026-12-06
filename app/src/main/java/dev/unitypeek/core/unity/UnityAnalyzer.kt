@@ -174,7 +174,7 @@ object UnityAnalyzer {
             sf.unityVersion.takeIf { it.isNotBlank() }?.let { unityVersions.add(it) }
 
             for (obj in sf.objects) {
-                val type = sf.typeFor(obj) ?: continue
+                val type = sf.typeFor(obj)
                 val classId = sf.classIdOf(obj)
                 val name = readObjectName(sf, obj, type)
                 val bytes = try {
@@ -192,7 +192,7 @@ object UnityAnalyzer {
                         size = bytes.size,
                         sourceFile = shortName,
                         bundlePath = bundlePath,
-                        typeTree = type.typeTree,
+                        typeTree = type?.typeTree,
                         rawBytes = bytes,
                         serializedFile = sf,
                         objectInfo = obj,
@@ -212,15 +212,18 @@ object UnityAnalyzer {
      *   m_Name       (string)
      * 所以先按这个最可靠的路径试读，失败再退回 TypeTree 精确跳读。
      */
-    private fun readObjectName(sf: SerializedFile, obj: ObjectInfo, type: SerializedType): String {
-        val bytes = sf.objectBytes(obj)
+    private fun readObjectName(sf: SerializedFile, obj: ObjectInfo, type: SerializedType?): String {
+        val bytes = try {
+            sf.objectBytes(obj)
+        } catch (e: Exception) {
+            return ""
+        }
 
-        // 路径一：绝大多数类型在 m_GameObject 之后紧跟 m_Name
-        val direct = tryReadStringAt(bytes, 12)
-        if (direct != null && direct.isNotBlank()) return direct
+        // 路径一：按类型特征猜名字（无 TypeTree 时也有效）
+        heuristicName(bytes, obj.classId)?.let { if (it.isNotBlank()) return it }
 
         // 路径二：按 TypeTree 精确跳过前序字段
-        val tree = type.typeTree ?: return ""
+        val tree = type?.typeTree ?: return ""
         val nameIndex = tree.root.children.indexOfFirst {
             it.name == "m_Name" && it.type == "string"
         }
@@ -248,6 +251,43 @@ object UnityAnalyzer {
         }
     }
 
+    /**
+     * 无 TypeTree 时的名字推断。
+     *
+     *  - GameObject(1)：m_Component(vector) + m_Layer(i32) + m_Name(string)
+     *  - 其它类型：绝大多数都是 m_GameObject(PPtr,12) + m_Name(string)
+     *  - 都失败时，在前 128 字节里按 4 字节步进扫描可打印字符串
+     */
+    private fun heuristicName(data: ByteArray, classId: Int): String? {
+        if (classId == 1) {
+            if (data.size >= 8) {
+                val count = readI32(data, 0)
+                if (count in 0..512) {
+                    val namePos = 4 + count * 12 + 4
+                    tryReadStringAt(data, namePos)?.let { if (it.isNotBlank()) return it }
+                }
+            }
+        }
+
+        tryReadStringAt(data, 12)?.let { if (it.isNotBlank()) return it }
+
+        var p = 8
+        val limit = minOf(data.size - 5, 160)
+        while (p < limit) {
+            tryReadStringAt(data, p)?.let { if (it.length >= 2 && it.any { c -> c.isLetter() }) return it }
+            p += 4
+        }
+        return null
+    }
+
+    private fun readI32(data: ByteArray, offset: Int): Int {
+        if (offset < 0 || offset + 4 > data.size) return Int.MIN_VALUE
+        return (data[offset].toInt() and 0xFF) or
+            ((data[offset + 1].toInt() and 0xFF) shl 8) or
+            ((data[offset + 2].toInt() and 0xFF) shl 16) or
+            ((data[offset + 3].toInt() and 0xFF) shl 24)
+    }
+
     /** 在指定偏移尝试读一个 Unity 字符串，非法则返回 null */
     private fun tryReadStringAt(data: ByteArray, offset: Int): String? {
         if (offset + 4 > data.size) return null
@@ -255,7 +295,7 @@ object UnityAnalyzer {
             ((data[offset + 1].toInt() and 0xFF) shl 8) or
             ((data[offset + 2].toInt() and 0xFF) shl 16) or
             ((data[offset + 3].toInt() and 0xFF) shl 24)
-        if (len < 0 || len > 256 || offset + 4 + len > data.size) return null
+        if (len < 0 || len > 512 || offset + 4 + len > data.size) return null
 
         val s = String(data, offset + 4, len, Charsets.UTF_8)
         // 路径/名称里不会出现控制字符

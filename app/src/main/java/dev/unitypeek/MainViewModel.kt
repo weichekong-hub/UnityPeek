@@ -10,6 +10,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.unitypeek.core.ApkContainer
 import dev.unitypeek.core.ApkEntry
+import dev.unitypeek.core.ApkEntryKind
 import dev.unitypeek.core.FileAccess
 import dev.unitypeek.core.unity.AnalyzeResult
 import dev.unitypeek.core.unity.AssetItem
@@ -120,7 +121,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { it.copy(stage = "检查文件类型…") }
                 val isApk = withContext(Dispatchers.Default) { ApkContainer.looksLikeApk(bytes) }
                 if (isApk) {
-                    val entries = withContext(Dispatchers.Default) { ApkContainer.listUnityEntries(bytes) }
+                    _state.update { it.copy(stage = "扫描 APK 内部资源…") }
+                    var scanned = 0
+                    val entries = withContext(Dispatchers.Default) {
+                        ApkContainer.listUnityEntries(bytes) { name ->
+                            scanned++
+                            if (scanned % 20 == 0) {
+                                _state.update { s -> s.copy(stage = "已发现 $scanned 个 Unity 文件…（${name.substringAfterLast('/')}）") }
+                            }
+                        }
+                    }
                     apkBytes = bytes
                     _state.update {
                         it.copy(
@@ -226,6 +236,106 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 _state.update {
                     it.copy(loading = false, error = "解析失败：${e.message}")
+                }
+            }
+        }
+    }
+
+    /**
+     * 一次性解析 APK 内所有 Unity 资源文件，合并成一个资源列表。
+     *
+     * 地址化（Addressables）的包会把资源拆成上千个独立文件，逐个点开不现实；
+     * 这里顺序解析并汇总，界面上的类型筛选 / 搜索 / 按类型导出都能直接用在合并结果上。
+     */
+    fun openAllApkEntries() {
+        val holder = apkBytes
+        if (holder == null) {
+            _state.update { it.copy(message = "APK 数据已失效，请重新选择文件") }
+            return
+        }
+        val targets = _state.value.apkEntries.filter {
+            it.kind == ApkEntryKind.BUNDLE || it.kind == ApkEntryKind.SERIALIZED
+        }
+        if (targets.isEmpty()) {
+            _state.update { it.copy(message = "没有可解析的 Unity 资源文件") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { s ->
+                s.copy(
+                    loading = true, progress = 0f,
+                    stage = "准备解析 ${targets.size} 个文件…",
+                    error = null, result = null, message = null,
+                    apkSourcePath = s.apkSourcePath ?: s.fileName,
+                )
+            }
+            try {
+                val assets = ArrayList<AssetItem>()
+                val logs = ArrayList<String>()
+                val warnings = ArrayList<String>()
+                val versions = LinkedHashSet<String>()
+                var done = 0
+                var failed = 0
+                var totalBytes = 0L
+                val budget = 150L * 1024 * 1024
+
+                for (entry in targets) {
+                    val bytes = withContext(Dispatchers.IO) {
+                        ApkContainer.readEntry(holder, entry.path)
+                    }
+                    if (bytes == null) {
+                        failed++
+                        continue
+                    }
+                    done++
+                    _state.update { s ->
+                        s.copy(
+                            progress = done.toFloat() / targets.size.toFloat(),
+                            stage = "解析 $done/${targets.size}：${entry.displayName}" +
+                                "（已得 ${assets.size} 个资源）",
+                        )
+                    }
+                    try {
+                        val r = UnityAnalyzer.analyzeBundle(entry.displayName, bytes)
+                        assets.addAll(r.assets)
+                        logs.addAll(r.logs)
+                        warnings.addAll(r.warnings)
+                        versions.addAll(r.unityVersions)
+                        totalBytes += r.assets.sumOf { a -> a.size.toLong() }
+                    } catch (e: Exception) {
+                        failed++
+                        warnings.add("${entry.displayName}：${e.message}")
+                    }
+                    if (totalBytes > budget) {
+                        warnings.add("已加载超过 150 MB 资源数据，为保证稳定提前停止；可单独打开剩余文件")
+                        break
+                    }
+                }
+
+                resCache = emptyMap()
+                val merged = AnalyzeResult(
+                    bundles = emptyList(),
+                    assets = assets,
+                    logs = logs,
+                    warnings = warnings,
+                    unityVersions = versions.toList(),
+                )
+                _state.update {
+                    it.copy(
+                        loading = false, progress = 1f, stage = "完成",
+                        result = merged,
+                        error = if (assets.isEmpty()) "扫描了 ${targets.size} 个文件，没有解析出资源" else null,
+                        message = "合并 ${targets.size} 个文件，共 ${assets.size} 个资源" +
+                            if (failed > 0) "（$failed 个失败）" else "",
+                    )
+                }
+            } catch (e: OutOfMemoryError) {
+                _state.update {
+                    it.copy(loading = false, error = "内存不足：该 APK 资源太多，建议逐个文件解析")
+                }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(loading = false, error = "批量解析失败：${e.message}")
                 }
             }
         }

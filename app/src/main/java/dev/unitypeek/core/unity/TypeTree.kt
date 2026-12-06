@@ -34,7 +34,8 @@ class TypeTreeNode(
 }
 
 class TypeTree(val nodes: List<TypeTreeNode>) {
-    val root: TypeTreeNode get() = nodes.first()
+    /** 根节点是数组里 level 最小的那个（通常是第一个） */
+    val root: TypeTreeNode get() = nodes.firstOrNull { it.level == nodes.minOf { n -> n.level } } ?: nodes.first()
 
     fun dump(): String {
         val sb = StringBuilder()
@@ -46,36 +47,34 @@ class TypeTree(val nodes: List<TypeTreeNode>) {
             sb.append('\n')
             n.children.forEach { visit(it, depth + 1) }
         }
-        if (nodes.isNotEmpty()) visit(nodes.first(), 0)
+        if (nodes.isNotEmpty()) visit(root, 0)
         return sb.toString()
     }
 }
 
 /**
- * TypeTree 二进制读取。
+ * TypeTree 读取，严格对齐 Unity/AssetStudio 的实现。
  *
- * 布局（v10+）：
- *   nodeCount            i32
- *   stringBufferSize     i32
- *   stringBuffer         bytes[stringBufferSize]
- *   nodes × nodeCount:
- *       level      u16
- *       typeOffset u32   （指向 stringBuffer 的字节偏移）
- *       nameOffset u32
- *       byteSize   i32
- *       index      i32
- *       metaFlag   i32   （仅 v19+）
- *
- * 说明：偏移最高位为 1 时，官方实现表示"引用 Unity 内置公共字符串表（CommonString）"。
- * 由于该表完全内嵌在 Unity 编辑器二进制中、影响面有限，本实现统一优先用本地
- * stringBuffer 解析；若失败再回退到内置表里最常用的基础类型名，保证名字可用。
+ * 两种格式：
+ *  1) Blob 格式（v >= 12 或 v == 10）
+ *       nodeCount      i32
+ *       stringBufSize  i32
+ *       nodes × nodeCount:
+ *           version      u16
+ *           level        u8
+ *           typeFlags    u8
+ *           typeStrOffset u32
+ *           nameStrOffset u32
+ *           byteSize     i32
+ *           index        i32
+ *           metaFlag     i32
+ *           [refTypeHash u64]   （仅 v >= 19）
+ *       stringBuffer   bytes[stringBufSize]   ← 注意在节点之后
+ *  2) 递归格式（更老的版本）：type/name 直接是 cstring，末尾跟 childrenCount
  */
 object TypeTreeReader {
 
-    /**
-     * 极简回退表：仅覆盖最常见的基元/容器名。
-     * 命中与否只影响「显示名称」，不影响字节读取（读取靠 byteSize 与层级）。
-     */
+    /** 极简回退表：命中与否只影响显示名称，不影响字节读取 */
     private val FALLBACK_STRINGS = listOf(
         "AABB", "AnimationClip", "AnimationCurve", "Array", "Base", "BitField", "bitset",
         "bool", "char", "ColorRGBA", "Component", "data", "deque", "double", "dynamic_array",
@@ -91,40 +90,87 @@ object TypeTreeReader {
     )
 
     fun read(r: UReader, formatVersion: Int): TypeTree {
+        val nodes = if (formatVersion >= 12 || formatVersion == 10) {
+            readBlob(r, formatVersion)
+        } else {
+            val out = ArrayList<TypeTreeNode>()
+            readLegacy(r, formatVersion, 0, out)
+            out
+        }
+        if (nodes.isEmpty()) throw UnityParseException("TypeTree 为空")
+        return TypeTree(buildTree(nodes))
+    }
+
+    // ---------------- Blob 格式 ----------------
+
+    private class RawNode(
+        val version: Int,
+        val level: Int,
+        val typeFlags: Int,
+        val typeOffset: Long,
+        val nameOffset: Long,
+        val byteSize: Int,
+        val index: Int,
+        val metaFlag: Int,
+    )
+
+    private fun readBlob(r: UReader, formatVersion: Int): List<TypeTreeNode> {
         val nodeCount = r.i32()
         if (nodeCount <= 0 || nodeCount > 500_000) {
             throw UnityParseException("TypeTree 节点数异常: $nodeCount")
         }
-
         val stringBufferSize = r.i32()
         if (stringBufferSize < 0 || stringBufferSize > 64 * 1024 * 1024) {
             throw UnityParseException("TypeTree 字符串缓冲长度异常: $stringBufferSize")
         }
-        val stringBuffer = if (stringBufferSize > 0) r.readBytes(stringBufferSize) else ByteArray(0)
 
-        val flat = ArrayList<TypeTreeNode>(nodeCount)
+        val raws = ArrayList<RawNode>(nodeCount)
         for (i in 0 until nodeCount) {
-            val level = r.u16()
+            val nodeVersion = r.u16()
+            val level = r.u8()
+            val typeFlags = r.u8()
             val typeOffset = r.u32()
             val nameOffset = r.u32()
             val byteSize = r.i32()
             val index = r.i32()
-            val metaFlag = if (formatVersion >= 19) r.i32() else 0
-
-            flat.add(
-                TypeTreeNode(
-                    level = level,
-                    type = resolve(typeOffset, stringBuffer),
-                    name = resolve(nameOffset, stringBuffer),
-                    byteSize = byteSize,
-                    index = index,
-                    metaFlag = metaFlag,
-                )
-            )
+            val metaFlag = r.i32()
+            if (formatVersion >= 19) r.u64() // refTypeHash
+            raws.add(RawNode(nodeVersion, level, typeFlags, typeOffset, nameOffset, byteSize, index, metaFlag))
         }
 
-        if (flat.isEmpty()) throw UnityParseException("TypeTree 为空")
-        return TypeTree(buildTree(flat))
+        val buffer = if (stringBufferSize > 0) r.readBytes(stringBufferSize) else ByteArray(0)
+
+        return raws.map { raw ->
+            TypeTreeNode(
+                level = raw.level,
+                type = resolveString(raw.typeOffset, buffer),
+                name = resolveString(raw.nameOffset, buffer),
+                byteSize = raw.byteSize,
+                index = raw.index,
+                metaFlag = raw.metaFlag,
+            )
+        }
+    }
+
+    // ---------------- 旧递归格式 ----------------
+
+    private fun readLegacy(r: UReader, formatVersion: Int, level: Int, out: MutableList<TypeTreeNode>) {
+        if (out.size > 500_000) throw UnityParseException("TypeTree 节点过多")
+        val type = r.cstring()
+        val name = r.cstring()
+        val byteSize = r.i32()
+        if (formatVersion == 2) r.i32()               // variableCount
+        if (formatVersion != 3) r.i32()               // index
+        r.i32()                                        // typeFlags
+        r.i32()                                        // version
+        val metaFlag = if (formatVersion != 3) r.i32() else 0
+        val node = TypeTreeNode(level, type, name, byteSize, 0, metaFlag)
+        out.add(node)
+        val childrenCount = r.i32()
+        if (childrenCount < 0 || childrenCount > 100_000) {
+            throw UnityParseException("TypeTree 子节点数异常: $childrenCount")
+        }
+        repeat(childrenCount) { readLegacy(r, formatVersion, level + 1, out) }
     }
 
     /** 用 level 把扁平列表还原成树 */
@@ -145,24 +191,18 @@ object TypeTreeReader {
         return roots
     }
 
-    private fun resolve(offset: Long, buffer: ByteArray): String {
-        val isCommon = (offset and 0x80000000L) != 0L
-        val idx = (offset and 0x7FFFFFFFL).toInt()
-
-        // 优先当作本地缓冲偏移（绝大多数 Unity 版本都是这样）
-        if (!isCommon) {
-            readLocal(buffer, idx)?.let { return it }
+    private fun resolveString(value: Long, buffer: ByteArray): String {
+        val isOffset = (value and 0x80000000L) == 0L
+        if (isOffset) {
+            readLocal(buffer, value.toInt())?.let { return it }
+            return "offset#$value"
         }
-        // 公共串表：本实现没有完整表，退化为固定名
-        if (isCommon) {
-            if (idx in FALLBACK_STRINGS.indices) return FALLBACK_STRINGS[idx]
-            readLocal(buffer, idx)?.let { return it }
-            return "common#$idx"
-        }
-        return "offset#$idx"
+        val idx = (value and 0x7FFFFFFFL).toInt()
+        // 没有完整 CommonString 表，用回退表近似
+        if (idx in FALLBACK_STRINGS.indices) return FALLBACK_STRINGS[idx]
+        return "common#$idx"
     }
 
-    /** 从字符串缓冲里读一个以 \0 结尾的字符串 */
     private fun readLocal(buffer: ByteArray, offset: Int): String? {
         if (offset < 0 || offset >= buffer.size) return null
         var end = offset
@@ -170,7 +210,6 @@ object TypeTreeReader {
         if (end == offset) return null
 
         val s = String(buffer, offset, end - offset, Charsets.UTF_8)
-        // 合法性检查：出现控制字符说明偏移不对
         for (ch in s) {
             if (ch < ' ' && ch != '\t') return null
         }

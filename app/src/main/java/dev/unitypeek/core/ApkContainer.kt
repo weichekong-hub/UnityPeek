@@ -1,22 +1,29 @@
 package dev.unitypeek.core
 
+import dev.unitypeek.core.unity.SerializedFileParser
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.zip.ZipInputStream
 
+/** APK 内文件的种类 */
+enum class ApkEntryKind(val label: String) {
+    BUNDLE("AssetBundle"),
+    SERIALIZED("序列化资源"),
+    UNSUPPORTED("不支持的容器"),
+    UNKNOWN("未知格式"),
+}
+
 /**
  * APK 内部的一个候选 Unity 文件。
  *
- * 一个 APK 里往往有几十上百个 Unity 文件：
- *   assets/bin/Data/<name>.assets        主数据（SerializedFile）
- *   assets/bin/Data/sharedassets*.assets
- *   assets/bin/Data/level0..N
- *   assets 下任意 bundle / ab 文件       AssetBundle
- *   assets/bin/Data/Managed/<name>.dll   （不在此列，不可解析）
+ * 注意：Unity 的地址化(Addressables)打包会把资源存成**无扩展名的哈希文件名**，
+ * 例如 assets/bin/Data/00a89e499667b4f61b7d6ad1c249d628。
+ * 所以不能靠文件名判断，必须看内容magic。
  */
 class ApkEntry(
     val path: String,
     val size: Long,
+    val kind: ApkEntryKind,
 ) {
     val displayName: String get() = path.substringAfterLast('/')
 
@@ -36,99 +43,98 @@ class ApkEntry(
 }
 
 /**
- * 把 APK 当容器来读。
- *
- * 用 ZipInputStream 顺序遍历（不需要随机访问，也不要把整个 APK 解压到磁盘）。
- * 注意：APK 是 zip，条目可能是 STORED 或 DEFLATED，ZipInputStream 两种都能读。
+ * 把 APK 当容器来读：顺序遍历 zip，逐条目看头部 magic 判断是不是 Unity 资源。
  */
 object ApkContainer {
 
-    /** 可作为 Unity 资源解析的扩展名 */
-    private val EXT_HINTS = listOf(
-        ".assets", ".bundle", ".ab", ".unity3d",
-    )
-
-    /** 无扩展名但有固定命名特征的文件 */
-    private val NAME_HINTS = listOf(
-        "cab-", "globalgamemanagers", "sharedassets", "level",
-    )
-
-    /** 明显不是资源容器的条目 */
-    private val IGNORED_EXT = listOf(
-        ".so", ".dll", ".txt", ".xml", ".json", ".png", ".jpg", ".webp",
-    )
-
     private const val BUFFER = 64 * 1024
+    private const val HEAD_BYTES = 96
 
-    /**
-     * 判断这段字节是不是 APK：
-     *  1) zip 魔数 PK\x03\x04
-     *  2) 内部存在 AndroidManifest.xml 或 classes*.dex
-     */
+    /** 明显不是资源容器的条目（按后缀跳过，纯优化，不影响正确性） */
+    private val IGNORED_EXT = listOf(
+        ".so", ".dll", ".dex", ".arsc", ".xml", ".png", ".jpg", ".jpeg", ".webp",
+        ".gif", ".ttf", ".otf", ".mp3", ".ogg", ".wav", ".properties", ".version",
+        ".txt", ".json", ".bin?",
+    )
+
     fun looksLikeApk(bytes: ByteArray): Boolean {
         if (bytes.size < 4) return false
         if (bytes[0] != 0x50.toByte() || bytes[1] != 0x4B.toByte()) return false
 
-        var manifest = false
-        var dex = false
         val buf = ByteArray(BUFFER)
         try {
             ZipInputStream(ByteArrayInputStream(bytes)).use { zin ->
                 while (true) {
                     val entry = zin.nextEntry ?: break
-                    if (entry.name == "AndroidManifest.xml") manifest = true
-                    if (entry.name.startsWith("classes") && entry.name.endsWith(".dex")) dex = true
-                    if (manifest) return true
-
-                    // 读空条目内容，才能继续 nextEntry
-                    while (true) {
-                        if (zin.read(buf) <= 0) break
-                    }
+                    if (entry.name == "AndroidManifest.xml") return true
+                    if (entry.name.startsWith("classes") && entry.name.endsWith(".dex")) return true
+                    while (true) { if (zin.read(buf) <= 0) break }
                 }
             }
         } catch (e: Exception) {
             return false
         }
-        return dex
+        return false
     }
 
-    /** 路径是否像可解析的 Unity 资源容器 */
-    fun isUnityPath(path: String): Boolean {
-        if (path.endsWith("/")) return false
-        val lower = path.lowercase()
-        if (!lower.startsWith("assets/")) return false
-        if (IGNORED_EXT.any { lower.endsWith(it) }) return false
-        if (EXT_HINTS.any { lower.endsWith(it) }) return true
-
-        // 无扩展名的 level0 / CAB-xxxx / globalgamemanagers
-        val base = lower.substringAfterLast('/')
-        val hasExtension = base.lastIndexOf('.') > 0
-        return !hasExtension && NAME_HINTS.any { base.startsWith(it) }
+    /** 只看内容判断类型 */
+    private fun classify(head: ByteArray): ApkEntryKind? {
+        if (head.size < 8) return null
+        val magic = String(head, 0, minOf(head.size, 12), Charsets.ISO_8859_1)
+        return when {
+            magic.startsWith("UnityFS") -> ApkEntryKind.BUNDLE
+            magic.startsWith("UnityWeb") || magic.startsWith("UnityRaw") -> ApkEntryKind.UNSUPPORTED
+            SerializedFileParser.looksLikeSerializedFileHeader(head) -> ApkEntryKind.SERIALIZED
+            else -> null
+        }
     }
 
     /**
-     * 列出 APK 内所有候选 Unity 文件。
-     * @param limit 最多返回多少个，避免超大 APK 把列表撑爆
+     * 扫描 APK 内所有 Unity 资源文件（按内容识别）。
      */
-    fun listUnityEntries(bytes: ByteArray, limit: Int = 500): List<ApkEntry> {
+    fun listUnityEntries(
+        bytes: ByteArray,
+        limit: Int = 2000,
+        onProgress: ((String) -> Unit)? = null,
+    ): List<ApkEntry> {
         val out = ArrayList<ApkEntry>()
         val buf = ByteArray(BUFFER)
         try {
             ZipInputStream(ByteArrayInputStream(bytes)).use { zin ->
                 while (out.size < limit) {
                     val entry = zin.nextEntry ?: break
-                    if (!entry.isDirectory && isUnityPath(entry.name)) {
-                        out.add(ApkEntry(entry.name, entry.size))
+                    if (entry.isDirectory) {
+                        while (true) { if (zin.read(buf) <= 0) break }
+                        continue
                     }
-                    while (true) {
-                        if (zin.read(buf) <= 0) break
+
+                    val lower = entry.name.lowercase()
+                    val skipByExt = IGNORED_EXT.any { lower.endsWith(it) }
+
+                    // 读开头一小段用于识别
+                    val head = ByteArray(HEAD_BYTES)
+                    var filled = 0
+                    while (filled < HEAD_BYTES) {
+                        val n = zin.read(head, filled, HEAD_BYTES - filled)
+                        if (n <= 0) break
+                        filled += n
                     }
+                    val headBytes = if (filled == HEAD_BYTES) head else head.copyOf(filled)
+
+                    val kind = if (skipByExt) null else classify(headBytes)
+                    if (kind != null) {
+                        out.add(ApkEntry(entry.name, entry.size, kind))
+                        onProgress?.invoke(entry.name)
+                    }
+
+                    // 读完剩余，才能进入下一条目
+                    while (true) { if (zin.read(buf) <= 0) break }
                 }
             }
         } catch (e: Exception) {
-            // 部分条目损坏时，返回已扫到的部分
+            // 部分条目损坏时返回已扫到的结果
         }
-        out.sortBy { it.path }
+        out.sortWith(compareBy({ it.parentDir }, { it.displayName }))
         return out
     }
 
@@ -149,9 +155,7 @@ object ApkContainer {
                         }
                         return out.toByteArray()
                     }
-                    while (true) {
-                        if (zin.read(buf) <= 0) break
-                    }
+                    while (true) { if (zin.read(buf) <= 0) break }
                 }
             }
         } catch (e: Exception) {
