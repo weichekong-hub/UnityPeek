@@ -353,10 +353,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun xmlEscape(s: String): String {
-        return s.replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-            .replace("\"", """)
+        val amp = "&" + "amp;"
+        val lt = "&" + "lt;"
+        val gt = "&" + "gt;"
+        return s.replace("&", amp).replace("<", lt).replace(">", gt)
     }
 
 /** 解析音频并写入缓存文件（供内嵌播放用），返回结果与说明文本 */
@@ -442,6 +442,97 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             ok++
                         } else {
                             fail++
+                        }
+                    } catch (e: Exception) {
+                        fail++
+                    }
+                    withContext(Dispatchers.Main) { onProgress(i + 1, targets.size) }
+                }
+            }
+            onDone("导出完成：成功 $ok，跳过 $fail")
+        }
+    }
+
+    /**
+     * 按资源类型批量导出。
+     *
+     * @param classId null 表示全部类型；否则只导出该 ClassID 的资源
+     *
+     * 每种类型会选最合适的产物格式：
+     *   贴图 → PNG（解不出则退回原始字节）
+     *   音频 → 原始音频（ogg/wav/mp3）
+     *   文本 → .txt
+     *   其它（Mesh/Shader/Font/MonoBehaviour…）→ .bytes 原始数据
+     */
+    fun exportByType(
+        context: android.content.Context,
+        classId: Int?,
+        onProgress: (Int, Int) -> Unit,
+        onDone: (String) -> Unit,
+    ) {
+        viewModelScope.launch {
+            val all = state.value.result?.assets ?: emptyList()
+            val targets = all.filter { classId == null || it.classId == classId }
+            if (targets.isEmpty()) {
+                onDone("没有可导出的资源")
+                return@launch
+            }
+
+            var ok = 0
+            var fail = 0
+            withContext(Dispatchers.IO) {
+                targets.forEachIndexed { i, asset ->
+                    try {
+                        val label = ClassIds.name(asset.classId)
+                        val base = safeFileName(asset.displayName) + "_${asset.pathId}"
+
+                        when {
+                            ClassIds.isTexture(asset.classId) -> {
+                                val decoded = decodeTexture(asset)
+                                val bmp = decoded.bitmap
+                                if (bmp != null) {
+                                    saveToDownloads(context, "$base.png", TextureExporter.toPng(bmp))
+                                    ok++
+                                } else {
+                                    saveToDownloads(context, "$base.bin", asset.rawBytes)
+                                    fail++
+                                }
+                            }
+
+                            ClassIds.isAudio(asset.classId) -> {
+                                val info = AudioExporter.readClip(asset) { key ->
+                                    resCache[key] ?: resCache[key.substringAfterLast('/')]
+                                }
+                                val extracted = AudioExporter.extract(info)
+                                val data = extracted.data
+                                if (data != null) {
+                                    saveToDownloads(
+                                        context,
+                                        "$base.${extracted.extension}",
+                                        data
+                                    )
+                                    ok++
+                                } else {
+                                    saveToDownloads(context, "$base.bin", asset.rawBytes)
+                                    fail++
+                                }
+                            }
+
+                            ClassIds.isTextAsset(asset.classId) -> {
+                                val text = TextAssetExporter.read(asset)
+                                saveToDownloads(
+                                    context,
+                                    "$base.txt",
+                                    text.content.toByteArray(Charsets.UTF_8)
+                                )
+                                ok++
+                            }
+
+                            else -> {
+                                // Mesh / Shader / Font / MonoBehaviour / Animator …
+                                saveToDownloads(context, "$base($label).bin", asset.rawBytes)
+                                ok++
+                            }
                         }
                     } catch (e: Exception) {
                         fail++

@@ -5,6 +5,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -36,6 +38,7 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
 
     var previewTarget by remember { mutableStateOf<AssetItem?>(null) }
     var bulkMessage by remember { mutableStateOf<String?>(null) }
+    var showExportPicker by remember { mutableStateOf(false) }
 
     val pickBundle = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -63,6 +66,23 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
         }
     }
 
+    // 按类型导出：类型选择对话框
+    if (showExportPicker) {
+        ExportTypeDialog(
+            state = state,
+            onDismiss = { showExportPicker = false },
+            onPick = { classId ->
+                showExportPicker = false
+                vm.exportByType(
+                    context,
+                    classId,
+                    onProgress = { _, _ -> },
+                    onDone = { msg -> bulkMessage = msg },
+                )
+            },
+        )
+    }
+
     // 预览对话框
     previewTarget?.let { asset ->
         PreviewDialog(
@@ -86,15 +106,9 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
         floatingActionButton = {
             if (state.result != null) {
                 ExtendedFloatingActionButton(
-                    onClick = {
-                        vm.exportAllTextures(
-                            context,
-                            onProgress = { _, _ -> },
-                            onDone = { msg -> bulkMessage = msg },
-                        )
-                    },
-                    icon = { Icon(Icons.Filled.Image, null) },
-                    text = { Text("批量导出贴图") },
+                    onClick = { showExportPicker = true },
+                    icon = { Icon(Icons.Filled.FileDownload, null) },
+                    text = { Text("按类型导出") },
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
                     contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                 )
@@ -374,6 +388,85 @@ private fun AssetListPane(
             items(assets, key = { it.key }) { asset ->
                 AssetRow(asset = asset, onClick = { onPreview(asset) })
             }
+        }
+    }
+}
+
+@Composable
+private fun ExportTypeDialog(
+    state: UiState,
+    onDismiss: () -> Unit,
+    onPick: (Int?) -> Unit,
+) {
+    val total = state.result?.assetCount ?: 0
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("选择要导出的资源类型") },
+        text = {
+            Column(
+                Modifier
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                ExportTypeRow(
+                    label = "全部类型",
+                    count = total,
+                    icon = Icons.Outlined.Inventory2,
+                    onClick = { onPick(null) },
+                )
+                state.typeSummary.forEach { entry ->
+                    val classId = entry.first
+                    val count = entry.second
+                    ExportTypeRow(
+                        label = ClassIds.name(classId),
+                        count = count,
+                        icon = iconForClass(classId),
+                        onClick = { onPick(classId) },
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "贴图导出 PNG，音频导出原格式，文本导出 .txt，其余类型导出原始 .bin",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.outline,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
+
+@Composable
+private fun ExportTypeRow(
+    label: String,
+    count: Int,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        color = androidx.compose.ui.graphics.Color.Transparent,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(icon, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(12.dp))
+            Text(
+                label,
+                style = MaterialTheme.typography.bodyLarge,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                "$count",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
