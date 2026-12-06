@@ -132,15 +132,31 @@ fun PreviewDialog(
                     }
                 }
                 if (ClassIds.isTextAsset(asset.classId)) {
-                    FilledTonalButton(
-                        onClick = {
-                            vm.exportText(context, asset) { message = it }
-                        },
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(Icons.Outlined.Save, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("导出文本")
+                    var textMenu by remember { mutableStateOf(false) }
+                    Box(Modifier.weight(1f)) {
+                        FilledTonalButton(
+                            onClick = { textMenu = true },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Outlined.Save, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("导出文本", maxLines = 1)
+                            Icon(Icons.Outlined.ArrowDropDown, null, Modifier.size(18.dp))
+                        }
+                        DropdownMenu(
+                            expanded = textMenu,
+                            onDismissRequest = { textMenu = false },
+                        ) {
+                            TextExportFormat.values().forEach { fmt ->
+                                DropdownMenuItem(
+                                    text = { Text(fmt.label) },
+                                    onClick = {
+                                        textMenu = false
+                                        vm.exportText(context, asset, fmt) { message = it }
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
                 if (ClassIds.isAudio(asset.classId)) {

@@ -10,6 +10,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -79,6 +80,7 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
                 state = state,
                 onPick = { pickBundle.launch(arrayOf("*/*")) },
                 onToggleLogs = vm::toggleLogs,
+                onBack = { vm.closeApkEntry() },
             )
         },
         floatingActionButton = {
@@ -106,6 +108,12 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
         ) {
             when {
                 state.loading -> LoadingPane(state)
+                state.apkEntries.isNotEmpty() && state.result == null && state.error == null ->
+                    ApkEntryListPane(
+                        state = state,
+                        onOpen = { vm.openApkEntry(it) },
+                        onPick = { pickBundle.launch(arrayOf("*/*")) },
+                    )
                 state.error != null -> ErrorPane(
                     message = state.error!!,
                     onRetry = { pickBundle.launch(arrayOf("*/*")) },
@@ -128,6 +136,7 @@ private fun TopArea(
     state: UiState,
     onPick: () -> Unit,
     onToggleLogs: () -> Unit,
+    onBack: () -> Unit,
 ) {
     LargeTopAppBar(
         title = {
@@ -139,12 +148,19 @@ private fun TopArea(
                 )
                 AnimatedVisibility(visible = state.fileName.isNotBlank()) {
                     Text(
-                        state.fileName,
+                        text = state.apkSourcePath ?: state.fileName,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+            }
+        },
+        navigationIcon = {
+            if (state.apkSourcePath != null) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回 APK 文件列表")
                 }
             }
         },
@@ -255,7 +271,7 @@ private fun EmptyPane(onPick: () -> Unit) {
         Text("解包 Unity 资源", style = MaterialTheme.typography.headlineSmall)
         Spacer(Modifier.height(8.dp))
         Text(
-            "选择一个 AssetBundle（.bundle / .ab / 无扩展名）或 SerializedFile（.assets），\n即可浏览其中的贴图、音频、文本与对象结构。",
+            "选择一个 AssetBundle（.bundle / .ab / 无扩展名）、SerializedFile（.assets），\n或者直接选一个 APK —— 会自动列出里面的 Unity 资源。",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -267,7 +283,7 @@ private fun EmptyPane(onPick: () -> Unit) {
         }
         Spacer(Modifier.height(12.dp))
         Text(
-            "支持 UnityFS / UnityWeb，自动处理 LZ4 与 LZMA 压缩块",
+            "支持 UnityFS / UnityWeb / APK，自动处理 LZ4 与 LZMA 压缩块",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.outline,
         )
@@ -357,6 +373,92 @@ private fun AssetListPane(
         ) {
             items(assets, key = { it.key }) { asset ->
                 AssetRow(asset = asset, onClick = { onPreview(asset) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun ApkEntryListPane(
+    state: UiState,
+    onOpen: (String) -> Unit,
+    onPick: () -> Unit,
+) {
+    val entries = state.apkEntries
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "APK 内发现 ${entries.size} 个 Unity 资源文件",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    "选择任意一个即可解析",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            AssistChip(
+                onClick = onPick,
+                label = { Text("换文件", style = MaterialTheme.typography.labelSmall) },
+                leadingIcon = { Icon(Icons.Outlined.FolderOpen, null, Modifier.size(16.dp)) },
+            )
+        }
+
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items(entries, key = { it.path }) { entry ->
+                Surface(
+                    onClick = { onOpen(entry.path) },
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            Icons.Outlined.Inventory2,
+                            null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                entry.displayName,
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                entry.parentDir,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            entry.readableSize,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.outline,
+                        )
+                    }
+                }
             }
         }
     }

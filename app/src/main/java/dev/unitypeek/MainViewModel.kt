@@ -8,6 +8,8 @@ import android.os.Environment
 import android.provider.MediaStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.unitypeek.core.ApkContainer
+import dev.unitypeek.core.ApkEntry
 import dev.unitypeek.core.FileAccess
 import dev.unitypeek.core.unity.AnalyzeResult
 import dev.unitypeek.core.unity.AssetItem
@@ -30,6 +32,14 @@ enum class SortMode(val label: String) {
     SIZE("按大小"),
 }
 
+/** 文本类资源的导出格式 */
+enum class TextExportFormat(val label: String, val extension: String) {
+    TXT("纯文本 .txt", ".txt"),
+    JSON("JSON .json", ".json"),
+    XML("XML .xml", ".xml"),
+    BYTES("原始字节 .bytes", ".bytes"),
+}
+
 data class UiState(
     val loading: Boolean = false,
     val progress: Float = 0f,
@@ -42,6 +52,10 @@ data class UiState(
     val sortMode: SortMode = SortMode.TYPE,
     val message: String? = null,
     val showLogs: Boolean = false,
+    /** 当前输入是 APK 时，内部候选 Unity 文件列表 */
+    val apkEntries: List<ApkEntry> = emptyList(),
+    /** 正在解析的 APK 内部条目路径（用于显示来源） */
+    val apkSourcePath: String? = null,
 ) {
     val assets: List<AssetItem>
         get() {
@@ -85,17 +99,42 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 缓存：已解析音频的本地文件路径 */
     private val audioCache = HashMap<String, String>()
 
+    /** 当前 APK 的原始字节（用于从中抽取内部条目） */
+    private var apkBytes: ByteArray? = null
+
     fun pickFile(context: android.content.Context, uri: Uri) {
         val name = FileAccess.displayName(context, uri)
+        apkBytes = null
         viewModelScope.launch {
             _state.update {
                 it.copy(
                     loading = true, progress = 0f, stage = "读取文件…",
-                    error = null, result = null, fileName = name, message = null
+                    error = null, result = null, fileName = name, message = null,
+                    apkEntries = emptyList(), apkSourcePath = null
                 )
             }
             try {
                 val bytes = withContext(Dispatchers.IO) { FileAccess.readAll(context, uri) }
+
+                // 先判断是不是 APK：是则列出内部候选资源，让用户选
+                _state.update { it.copy(stage = "检查文件类型…") }
+                val isApk = withContext(Dispatchers.Default) { ApkContainer.looksLikeApk(bytes) }
+                if (isApk) {
+                    val entries = withContext(Dispatchers.Default) { ApkContainer.listUnityEntries(bytes) }
+                    apkBytes = bytes
+                    _state.update {
+                        it.copy(
+                            loading = false, progress = 0f, stage = "",
+                            fileName = name,
+                            apkEntries = entries,
+                            error = if (entries.isEmpty())
+                                "这是一个 APK，但里面没有找到可解析的 Unity 资源\n（可能资源已加密或不是 Unity 引擎）"
+                            else null,
+                        )
+                    }
+                    return@launch
+                }
+
                 _state.update {
                     it.copy(stage = "解析中…（${formatSize(bytes.size.toLong())}）")
                 }
@@ -142,9 +181,65 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 选中 APK 内部的一个 Unity 文件并解析 */
+    fun openApkEntry(name: String) {
+        val holder = apkBytes
+        if (holder == null) {
+            _state.update { it.copy(message = "APK 数据已失效，请重新选择文件") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    loading = true, progress = 0f, stage = "抽取 $name …",
+                    error = null, result = null, message = null,
+                    apkSourcePath = name,
+                )
+            }
+            try {
+                val entryBytes = withContext(Dispatchers.IO) {
+                    ApkContainer.readEntry(holder, name)
+                } ?: throw IllegalStateException("无法从 APK 中读出 $name")
+
+                _state.update {
+                    it.copy(stage = "解析中…（${formatSize(entryBytes.size.toLong())}）")
+                }
+                val shortName = name.substringAfterLast('/')
+                val result = withContext(Dispatchers.Default) {
+                    UnityAnalyzer.analyzeBundle(shortName, entryBytes) { p, msg ->
+                        _state.update { s -> s.copy(progress = p, stage = msg) }
+                    }
+                }
+                resCache = emptyMap()
+
+                _state.update {
+                    it.copy(
+                        loading = false, progress = 1f, stage = "完成",
+                        result = result,
+                        error = if (result.assets.isEmpty()) "解析成功但没有发现可浏览资源" else null,
+                    )
+                }
+            } catch (e: OutOfMemoryError) {
+                _state.update {
+                    it.copy(loading = false, error = "内存不足：该资源过大")
+                }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(loading = false, error = "解析失败：${e.message}")
+                }
+            }
+        }
+    }
+
+    /** 返回 APK 条目列表，供 UI 返回上一层 */
+    fun closeApkEntry() {
+        _state.update {
+            it.copy(result = null, error = null, apkSourcePath = null, progress = 0f, stage = "")
+        }
+    }
+
     fun decodeTexture(asset: AssetItem): TextureExporter.DecodeResult =
         TextureExporter.decode(asset) { key -> resCache[key] ?: resCache[key.substringAfterLast('/')] }
-
     /** 解析纹理（放在后台线程执行，避免大图卡 UI） */
     suspend fun decodeTextureAsync(asset: AssetItem): TextureExporter.DecodeResult =
         withContext(Dispatchers.Default) {
@@ -196,19 +291,72 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 导出文本内容 */
-    fun exportText(context: android.content.Context, asset: AssetItem, onDone: (String) -> Unit) {
+    /** 导出文本内容（按用户选择的格式） */
+    fun exportText(
+        context: android.content.Context,
+        asset: AssetItem,
+        format: TextExportFormat,
+        onDone: (String) -> Unit,
+    ) {
         viewModelScope.launch {
             try {
                 val text = TextAssetExporter.read(asset)
-                val ext = guessTextExt(text.content, asset.displayName)
-                val name = safeFileName(asset.displayName) + ext
-                withContext(Dispatchers.IO) { saveToDownloads(context, name, text.bytes) }
-                onDone("已导出 $name")
+                val baseName = safeFileName(asset.displayName)
+                val (fileName, data) = when (format) {
+                    TextExportFormat.TXT -> baseName + ".txt" to text.content.toByteArray(Charsets.UTF_8)
+                    TextExportFormat.JSON -> baseName + ".json" to toJson(text).toByteArray(Charsets.UTF_8)
+                    TextExportFormat.XML -> baseName + ".xml" to toXml(text).toByteArray(Charsets.UTF_8)
+                    TextExportFormat.BYTES -> baseName + ".bytes" to text.bytes
+                }
+                withContext(Dispatchers.IO) { saveToDownloads(context, fileName, data) }
+                onDone("已导出 $fileName（${format.label}）")
             } catch (e: Exception) {
                 onDone("导出失败：${e.message}")
             }
         }
+    }
+
+    /** 把文本资源包装成 JSON 文档，便于外部编辑后再回写 */
+    private fun toJson(text: TextAssetExporter.TextResult): String {
+        return buildString {
+            append("{\n")
+            append("  \"name\": \"").append(jsonEscape(text.name)).append("\",\n")
+            append("  \"size\": ").append(text.bytes.size).append(",\n")
+            append("  \"content\": \"").append(jsonEscape(text.content)).append("\"\n")
+            append("}\n")
+        }
+    }
+
+    private fun toXml(text: TextAssetExporter.TextResult): String {
+        return buildString {
+            append("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
+            append("<textAsset name=\"").append(xmlEscape(text.name)).append("\" size=\"")
+                .append(text.bytes.size).append("\">\n")
+            append(xmlEscape(text.content))
+            append("\n</textAsset>\n")
+        }
+    }
+
+    private fun jsonEscape(s: String): String {
+        val sb = StringBuilder(s.length + 16)
+        for (ch in s) {
+            when (ch) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> if (ch < ' ') sb.append(String.format("\\u%04x", ch.code)) else sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun xmlEscape(s: String): String {
+        return s.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", """)
     }
 
 /** 解析音频并写入缓存文件（供内嵌播放用），返回结果与说明文本 */
@@ -337,16 +485,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         "mp3" -> "audio/mpeg"
         "wav" -> "audio/wav"
         else -> "application/octet-stream"
-    }
-
-    private fun guessTextExt(content: String, fallbackName: String): String {
-        val trimmed = content.trimStart()
-        return when {
-            trimmed.startsWith("{") || trimmed.startsWith("[") -> ".json"
-            trimmed.startsWith("<") -> ".xml"
-            fallbackName.contains("shader", true) -> ".shader"
-            else -> ".txt"
-        }
     }
 
     private fun safeFileName(name: String): String {
