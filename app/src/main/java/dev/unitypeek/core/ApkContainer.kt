@@ -8,11 +8,11 @@ import java.util.zip.ZipInputStream
  * APK 内部的一个候选 Unity 文件。
  *
  * 一个 APK 里往往有几十上百个 Unity 文件：
- *   assets/bin/Data/*.assets        主数据（SerializedFile）
+ *   assets/bin/Data/<name>.assets        主数据（SerializedFile）
  *   assets/bin/Data/sharedassets*.assets
  *   assets/bin/Data/level0..N
- *   assets/**/*.bundle / *.ab       AssetBundle
- *   assets/bin/Data/Managed/*.dll   （不在此列，不可解析）
+ *   assets 下任意 bundle / ab 文件       AssetBundle
+ *   assets/bin/Data/Managed/<name>.dll   （不在此列，不可解析）
  */
 class ApkEntry(
     val path: String,
